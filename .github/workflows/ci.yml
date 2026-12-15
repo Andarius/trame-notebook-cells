@@ -41,7 +41,8 @@ jobs:
       - name: Compose the plugin into Trame
         run: |
           echo '{ "plugins": ["../trame-notebook-cells"] }' > trame/plugins.local.json
-          cd trame && bun install --frozen-lockfile && (cd app/web && npm ci) && bun scripts/gen-plugins.ts
+          cd trame && if [ -f bun.lock ]; then bun install --frozen-lockfile; else npm ci; fi  # Trame dropped Bun after v0.43
+          (cd app/web && npm ci) && node scripts/gen-plugins.ts
 
       - name: Backend under Trame's lints and unit tests
         run: |
