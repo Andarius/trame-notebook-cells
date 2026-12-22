@@ -1,16 +1,18 @@
 // Notebook cells: a page's `code` blocks run on a Jupyter kernel. The kernel lives in a
-// Jupyter Server the user points the plugin at, else one the plugin runs itself; execution streams back as NDJSON events.
+// Jupyter Server the user points the plugin at, else one the plugin runs itself; execution streams back as JSON events.
 use crate::plugins::api::{Native, Plugin, RouteFuture, blocking, json_response, settings};
 use anyhow::{Context, Result, anyhow, bail};
 use axum::{
-    body::{Body, Bytes},
-    http::StatusCode,
+    body::Body,
+    extract::{
+        FromRequest,
+        ws::{self, WebSocket, WebSocketUpgrade},
+    },
     response::{IntoResponse, Response},
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 
 mod introspect;
@@ -485,10 +487,10 @@ async fn ensure_kernel(server: &Server, wanted: Option<&str>) -> Result<String> 
         .ok_or_else(|| anyhow!("kernel start failed"))
 }
 
-fn event(tx: &mpsc::Sender<Result<Bytes, std::io::Error>>, value: &Value) -> bool {
-    let mut line = value.to_string();
-    line.push('\n');
-    tx.try_send(Ok(Bytes::from(line))).is_ok()
+/// Sends one event to the page; false once it went away.
+async fn event(page: &mut WebSocket, value: &Value) -> bool {
+    let text = ws::Message::Text(value.to_string().into());
+    page.send(text).await.is_ok()
 }
 
 type Channel =
@@ -565,13 +567,16 @@ fn kernel_time(m: &Value) -> Option<chrono::DateTime<chrono::FixedOffset>> {
 }
 
 // One execute_request over the kernel's websocket; iopub messages of that request become events.
-async fn run_cell(
-    server: Server,
-    kernel: String,
-    code: String,
-    theme: &'static str,
-    tx: mpsc::Sender<Result<Bytes, std::io::Error>>,
-) -> Result<()> {
+async fn run_cell(settings_path: &Path, cell: &Value, page: &mut WebSocket) -> Result<()> {
+    let server = Server::from(&settings::plugin(settings_path, ID))?;
+    let code = cell["code"].as_str().unwrap_or("");
+    let theme = if cell["theme"] == "light" {
+        "light"
+    } else {
+        "dark"
+    };
+    let kernel = ensure_kernel(&server, cell["kernel"].as_str()).await?;
+    event(page, &json!({"type": "start", "kernel": kernel})).await;
     let mut shell = Shell::open(&server, &kernel).await?;
     // queued ahead of the cell on the same shell; its own replies are filtered out below
     shell
@@ -632,7 +637,7 @@ async fn run_cell(
             _ => None,
         };
         if let Some(out) = out
-            && !event(&tx, &out)
+            && !event(page, &out).await
         {
             break; // the page went away
         }
@@ -699,6 +704,33 @@ async fn notebook(server: &Server, path: &str) -> Result<Value> {
         })
         .collect();
     Ok(json!({"path": path, "cells": cells}))
+}
+
+/// A cell's run: the page sends `{code, kernel, theme}` and gets the events until the kernel is idle.
+/// A WebSocket, since Trame's desktop app only has whole responses.
+async fn execute(settings_path: PathBuf, req: axum::extract::Request) -> Response {
+    let upgrade = match WebSocketUpgrade::from_request(req, &()).await {
+        Ok(upgrade) => upgrade,
+        Err(e) => return e.into_response(),
+    };
+    upgrade.on_upgrade(async move |mut page| {
+        let Some(Ok(ws::Message::Text(cell))) = page.recv().await else {
+            return;
+        };
+        let cell = serde_json::from_str(&cell).unwrap_or(Value::Null);
+        if let Err(e) = run_cell(&settings_path, &cell, &mut page).await {
+            event(
+                &mut page,
+                &json!({"type": "failed", "error": format!("{e:#}")}),
+            )
+            .await;
+        }
+        let done = ws::CloseFrame {
+            code: ws::close_code::NORMAL,
+            reason: "".into(),
+        };
+        let _ = page.send(ws::Message::Close(Some(done))).await;
+    })
 }
 
 async fn handle(
@@ -886,39 +918,6 @@ async fn handle(
                 .await
                 .map_or_else(|e| failed(&e), |v| json_response(200, v))
         }
-        ("/execute", "POST") => {
-            let code = body["code"].as_str().unwrap_or("").to_owned();
-            let theme = if body["theme"] == "light" {
-                "light"
-            } else {
-                "dark"
-            };
-            let kernel = match ensure_kernel(&server, body["kernel"].as_str()).await {
-                Ok(k) => k,
-                Err(e) => return failed(&e),
-            };
-            let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(256);
-            let started = json!({"type": "start", "kernel": kernel});
-            event(&tx, &started);
-            tokio::spawn(async move {
-                if let Err(e) = run_cell(server, kernel, code, theme, tx.clone()).await {
-                    event(&tx, &json!({"type": "failed", "error": e.to_string()}));
-                }
-            });
-            let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-                rx.recv().await.map(|item| (item, rx))
-            });
-            (
-                StatusCode::OK,
-                [
-                    ("content-type", "application/x-ndjson"),
-                    ("cache-control", "no-store"),
-                    ("x-accel-buffering", "no"),
-                ],
-                Body::from_stream(stream),
-            )
-                .into_response()
-        }
         _ => json_response(404, json!({"error": "not found"})),
     }
 }
@@ -967,6 +966,9 @@ impl Plugin for NotebookCells {
         req: axum::http::Request<Body>,
     ) -> RouteFuture {
         Box::pin(async move {
+            if sub == "/execute" {
+                return execute(native.settings, req).await;
+            }
             let method = req.method().to_string();
             let query = req.uri().query().unwrap_or("").to_owned();
             let Ok(bytes) = axum::body::to_bytes(req.into_body(), usize::MAX).await else {
@@ -979,8 +981,29 @@ impl Plugin for NotebookCells {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    /// A test's own folder, removed with it.
+    pub(super) struct Scratch(PathBuf);
+    impl Scratch {
+        pub(super) fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("notebook-cells-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl std::ops::Deref for Scratch {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn sanitize_keeps_only_url_token_and_enabled() {
@@ -1077,10 +1100,7 @@ mod tests {
 
     #[test]
     fn project_settings_are_validated() {
-        let dir = crate::plugins::api::scratch_root(
-            &crate::plugins::api::workspace().join(format!(".scratch/kp-{}", uuid::Uuid::new_v4())),
-        )
-        .unwrap();
+        let dir = Scratch::new();
         std::fs::write(dir.join("pyproject.toml"), "[project]\nname='x'\n").unwrap();
         let path = dir.to_string_lossy().into_owned();
         let ok = parse_project(&json!({"path": path, "packages": ["pandas", " "], "env": {"A_1": "x"}, "python": "3.12"})).unwrap();
@@ -1099,7 +1119,6 @@ mod tests {
             let err = parse_project(&body).unwrap_err().to_string();
             assert!(err.contains(why), "{body}: {err}");
         }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -33,6 +33,7 @@ const cellText = (c: Element) => (c.textContent ?? "").trim();
 /** The single `table.dataframe` in a pandas HTML repr; null for anything else (MultiIndex spans, extra markup). */
 export function parseFrame(html: string): Frame | null {
   if (!html.includes("dataframe")) return null;
+  if (typeof DOMParser === "undefined") return parseFrameMarkup(html);
   const doc = new DOMParser().parseFromString(html, "text/html");
   const tables = doc.querySelectorAll("table");
   const t = tables[0];
@@ -53,6 +54,42 @@ export function parseFrame(html: string): Frame | null {
   }
   const note = shapeNote(doc.body.textContent ?? "");
   // pandas' "..." row stands for the rows it left out
+  const shown = rows.filter((r) => !r.every((c) => c === "...")).length;
+  return { columns, indexName, index, rows, shape: note ?? [shown, columns.length] };
+}
+
+// The desktop app has no DOMParser: pandas' regular markup is read directly.
+const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'", nbsp: " " };
+const textOf = (markup: string) => markup.replace(/<[^>]*>/g, "").replace(/&(amp|lt|gt|quot|#39|nbsp);/g, (_, e: string) => ENTITIES[e]).trim();
+
+function rowsOf(section: string): { tag: string; text: string; spans: boolean }[][] {
+  return [...section.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)].map(([, row]) =>
+    [...row.matchAll(/<(th|td)\b([^>]*)>([\s\S]*?)<\/\1>/gi)].map(([, tag, attrs, inner]) => ({
+      tag: tag.toUpperCase(),
+      text: textOf(inner),
+      spans: /\b(colspan|rowspan)=/i.test(attrs),
+    }))
+  );
+}
+
+function parseFrameMarkup(html: string): Frame | null {
+  const tables = html.match(/<table\b[\s\S]*?<\/table>/gi) ?? [];
+  if (tables.length !== 1 || !/^<table\b[^>]*\bclass="[^"]*\bdataframe\b/i.test(tables[0])) return null;
+  const head = rowsOf(/<thead\b[^>]*>([\s\S]*?)<\/thead>/i.exec(tables[0])?.[1] ?? "");
+  const body = /<tbody\b[^>]*>([\s\S]*?)<\/tbody>/i.exec(tables[0])?.[1];
+  if (!head.length || head.length > 2 || body === undefined) return null;
+  const bodyRows = rowsOf(body);
+  if ([...head, ...bodyRows].some((r) => r.some((c) => c.spans))) return null;
+  const columns = head[0].slice(1).map((c) => c.text);
+  const indexName = (head.length === 2 ? head[1][0] : head[0][0])?.text ?? "";
+  const index: string[] = [];
+  const rows: string[][] = [];
+  for (const cells of bodyRows) {
+    if (cells.length !== columns.length + 1 || cells[0].tag !== "TH") return null;
+    index.push(cells[0].text);
+    rows.push(cells.slice(1).map((c) => c.text));
+  }
+  const note = shapeNote(textOf(html.replace(/<[^>]*>/g, " ")));
   const shown = rows.filter((r) => !r.every((c) => c === "...")).length;
   return { columns, indexName, index, rows, shape: note ?? [shown, columns.length] };
 }

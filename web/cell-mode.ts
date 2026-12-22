@@ -3,9 +3,32 @@ import { store } from "./store";
 
 const selected = store<string | null>(null);
 
+// The desktop app has no DOM to query: there, cells and their editors register themselves.
+export type HostElement = { focus(): void; getBoundingClientRect(): { top: number } };
+const dom = typeof document !== "undefined";
+const cells = new Map<string, HostElement>();
+const editors = new Map<string, HostElement>();
+let editing: string | null = null;
+
+function register(map: Map<string, HostElement>, id: string, el: HostElement | null) {
+  if (el) map.set(id, el);
+  return () => {
+    if (map.get(id) === el) map.delete(id);
+  };
+}
+export const registerCellElement = (id: string, el: HostElement | null) => register(cells, id, el);
+export const registerEditor = (id: string, el: HostElement | null) => register(editors, id, el);
+
+/** A native editor took or lost the keyboard. */
+export function editorFocus(id: string, on: boolean) {
+  if (on) selected.set(id);
+  if (on || editing === id) editing = on ? id : null;
+}
+
 export function selectCell(id: string | null) {
   selected.set(id);
-  if (id) requestAnimationFrame(() => cellEl(id)?.focus({ preventScroll: false }));
+  // a click in a native editor reaches its cell too: the editor keeps the keyboard
+  if (id) requestAnimationFrame(() => editing !== id && cellEl(id)?.focus());
 }
 
 /** Mark the cell current without moving focus (its editor just took it). */
@@ -13,13 +36,22 @@ export const markCell = (id: string) => selected.set(id);
 
 export const useSelectedCell = selected.use;
 
-export const pageOrder = () => [...document.querySelectorAll<HTMLElement>("[data-cell-id]")].map((el) => el.dataset.cellId ?? "");
-const cellEl = (id: string) => document.querySelector<HTMLElement>(`[data-cell-id="${CSS.escape(id)}"]`);
+/** The mounted cells, top to bottom. */
+export function pageOrder(): string[] {
+  if (dom) return [...document.querySelectorAll<HTMLElement>("[data-cell-id]")].map((el) => el.dataset.cellId ?? "");
+  // equal before the first layout: they stay in mount order
+  const top = new Map([...cells].map(([id, el]) => [id, el.getBoundingClientRect().top]));
+  return [...top.keys()].sort((a, b) => top.get(a)! - top.get(b)!);
+}
+const cellEl = (id: string): HostElement | null | undefined =>
+  dom ? document.querySelector<HTMLElement>(`[data-cell-id="${CSS.escape(id)}"]`) : cells.get(id);
+const editorEl = (id: string): HostElement | null | undefined =>
+  dom ? document.querySelector<HTMLElement>(`[data-cell-id="${CSS.escape(id)}"] .cm-content`) : editors.get(id);
 
 /** Edit mode: focus the cell's editor. */
 export function editCell(id: string) {
   selected.set(id);
-  requestAnimationFrame(() => cellEl(id)?.querySelector<HTMLElement>(".cm-content")?.focus());
+  requestAnimationFrame(() => editorEl(id)?.focus());
 }
 
 /** The cell id `step` cells away in page order, or null past either end. */

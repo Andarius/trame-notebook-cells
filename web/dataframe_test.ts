@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { asNumber, compareCells, isNumeric, shapeNote } from "./dataframe";
+import { asNumber, compareCells, isNumeric, parseFrame, shapeNote } from "./dataframe";
 
 test.each([
   ["thousands", "1,234.5", 1234.5],
@@ -35,4 +35,22 @@ test.each([
   ["none", "2 rows", null],
 ])("shapeNote: %s", (_id, text, want) => {
   expect(shapeNote(text)).toEqual(want);
+});
+
+// bun has no DOMParser, like the desktop app
+const frame = (body: string, head = "<tr><th></th><th>os</th><th>n</th></tr>", note = "") =>
+  `<div><style scoped>.dataframe tbody tr th { x: y }</style><table border="1" class="dataframe"><thead>${head}</thead><tbody>${body}</tbody></table>${note}</div>`;
+const ROW = "<tr><th>0</th><td>a &amp; <b>b</b> &lt;c&gt;</td><td>1</td></tr>";
+test.each([
+  ["cells and entities", frame(ROW), { columns: ["os", "n"], indexName: "", index: ["0"], rows: [["a & b <c>", "1"]], shape: [1, 2] }],
+  [
+    "a named index and a truncated table",
+    frame(`${ROW}<tr><th>...</th><td>...</td><td>...</td></tr>`, "<tr><th></th><th>os</th><th>n</th></tr><tr><th>id</th><th></th><th></th></tr>", "<p>90 rows × 2 columns</p>"),
+    { columns: ["os", "n"], indexName: "id", index: ["0", "..."], rows: [["a & b <c>", "1"], ["...", "..."]], shape: [90, 2] },
+  ],
+  ["a MultiIndex spans cells", frame(ROW.replace("<th>", '<th rowspan="2">')), null],
+  ["two tables", frame(ROW) + frame(ROW), null],
+  ["another table", frame(ROW).replace('class="dataframe"', 'class="x"'), null],
+])("parseFrame without a DOM: %s", (_id, html, want) => {
+  expect(parseFrame(html)).toEqual(want as ReturnType<typeof parseFrame>);
 });

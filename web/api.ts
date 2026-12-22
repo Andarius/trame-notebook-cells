@@ -79,32 +79,35 @@ export const readNotebook = (path: string) =>
 
 // Runs `code` and hands every event to `onEvent` as it streams; resolves when the kernel is idle again.
 // `theme` colours the kernel's "trame" plot style like the page
-export async function execute(
+export function execute(
   code: string,
   kernel: string | null,
   theme: "dark" | "light",
   onEvent: (ev: CellEvent) => void,
-  signal?: AbortSignal,
-) {
-  const res = await post("/execute", { code, kernel, theme }, signal);
-  if (!res.ok) await json(res);
-  if (!res.body) throw new Error("no output stream");
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buf = "";
-  for (;;) {
-    const { value, done } = await reader.read();
-    buf += decoder.decode(value, { stream: !done });
-    const lines = buf.split("\n");
-    buf = done ? "" : lines.pop() ?? "";
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      try {
-        onEvent(JSON.parse(line) as CellEvent);
-      } catch { /* a torn line at the end of the stream */ }
-    }
-    if (done) break;
-  }
+  signal: AbortSignal,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const socket = new WebSocket(`${BASE}/execute`);
+    let started = false;
+    const finish = (error?: string) => {
+      signal.removeEventListener("abort", aborted);
+      socket.onmessage = socket.onclose = null;
+      socket.close();
+      if (error) reject(new Error(error));
+      else resolve();
+    };
+    const aborted = () => finish("aborted");
+    signal.addEventListener("abort", aborted);
+    socket.onopen = () => socket.send(JSON.stringify({ code, kernel, theme }));
+    socket.onmessage = ({ data }) => {
+      const ev = JSON.parse(data as string) as CellEvent;
+      // no kernel to run on: the cell keeps its outputs
+      if (ev.type === "failed" && !started) return finish(ev.error);
+      started ||= ev.type === "start";
+      onEvent(ev);
+    };
+    socket.onclose = (e) => finish(e.code === 1000 ? undefined : "the Notebook cells plugin stopped answering");
+  });
 }
 
 // The kernel the page's cells run on, shared by every cell in the window.

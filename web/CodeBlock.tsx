@@ -2,7 +2,7 @@
 import { useEffect, useRef, useState } from "react";
 import { type BlockViewProps, Button, ErrorNote, IconButton, type PluginBlock, useResolvedTheme } from "@trame/web-api";
 import { execute, interrupt, noteCellRan, setPreferredKernel, usePreferredKernel } from "./api";
-import { editCell, markCell, neighbourCell, registerCell, selectCell, useSelectedCell } from "./cell-mode";
+import { editCell, markCell, neighbourCell, registerCell, registerCellElement, selectCell, useSelectedCell } from "./cell-mode";
 import { applyEvent, CellOutputs, type RunState, storable } from "./cell-output";
 import { CodeEditor } from "./CodeEditor";
 import { dropCell, setCellSource } from "./notebook";
@@ -61,6 +61,7 @@ function CodeBlock({ block: raw, enabled, onPatch, onRemove, onInsert, onOpenSet
   const selected = useSelectedCell() === id;
   const lastKey = useRef<{ key: string; at: number } | null>(null);
   const abort = useRef<AbortController | null>(null);
+  const element = useRef<HTMLDivElement | null>(null);
   const patchRef = useRef(onPatch);
   patchRef.current = onPatch;
 
@@ -70,6 +71,7 @@ function CodeBlock({ block: raw, enabled, onPatch, onRemove, onInsert, onOpenSet
   // the notebook-wide lint reads every cell's live text
   useEffect(() => setCellSource(id, draft), [id, draft]);
   useEffect(() => () => dropCell(id), [id]);
+  useEffect(() => registerCellElement(id, element.current), [id]);
 
   const commitSource = () => {
     if (draft !== block.source) onPatch({ source: draft });
@@ -163,6 +165,7 @@ function CodeBlock({ block: raw, enabled, onPatch, onRemove, onInsert, onOpenSet
 
   return (
     <div
+      ref={element}
       data-cell-id={id}
       tabIndex={-1}
       onKeyDown={onCommandKey}

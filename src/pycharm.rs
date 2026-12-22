@@ -250,10 +250,7 @@ mod tests {
 
     #[test]
     fn config_dir_picks_the_newest_version() {
-        let base = crate::plugins::api::scratch_root(
-            &crate::plugins::api::workspace().join(format!(".scratch/jb-{}", uuid::Uuid::new_v4())),
-        )
-        .unwrap();
+        let base = super::super::tests::Scratch::new();
         for d in [
             "PyCharm2026.2",
             "PyCharm2026.10",
@@ -267,6 +264,5 @@ mod tests {
             config_dir(&base).unwrap().file_name().unwrap(),
             "PyCharm2026.10"
         );
-        std::fs::remove_dir_all(base).unwrap();
     }
 }

@@ -36,7 +36,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: trame
+          workspaces: |
+            trame
+            trame-notebook-cells
 
       - name: Compose the plugin into Trame
         run: |
@@ -53,9 +55,12 @@ jobs:
       - name: Formatting, lint and bun tests (just lint)
         run: |
           cd trame-notebook-cells
-          rustfmt --check src/mod.rs
+          rustfmt --check src/main.rs
           ../trame/node_modules/.bin/oxlint -c ../trame/.oxlintrc.json web
           bun test
+
+      - name: Test and package the plugin as its own program
+        run: node trame/scripts/package-plugin.ts trame-notebook-cells --fast --local --test
 
       - name: Web typecheck
         run: cd trame/app/web && npm run typecheck

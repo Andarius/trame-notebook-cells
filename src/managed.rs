@@ -161,6 +161,22 @@ fn command() -> Result<Command> {
     Ok(Command::new(bin))
 }
 
+/// `cmd`'s program and arguments, ended once its stdin closes: however the plugin dies, the server does not outlive it.
+fn leased(cmd: &Command) -> Command {
+    // the reader is in the group it ends; `exec` keeps the shell's pid, the group's, for the server
+    const SCRIPT: &str = r#"exec 3<&0
+(read -r _ <&3; kill -s TERM -- "-$$") &
+exec "$@" 3<&- </dev/null"#;
+    let mut leased = Command::new("/bin/sh");
+    leased
+        .args(["-c", SCRIPT, "sh"])
+        .arg(cmd.as_std().get_program())
+        .args(cmd.as_std().get_args())
+        .stdin(std::process::Stdio::piped())
+        .process_group(0);
+    leased
+}
+
 fn spawn(s: &mut State) -> Result<()> {
     let port = std::net::TcpListener::bind("127.0.0.1:0")?
         .local_addr()?
@@ -173,16 +189,16 @@ fn spawn(s: &mut State) -> Result<()> {
         "--ServerApp.ip=127.0.0.1",
         &format!("--ServerApp.port={port}"),
         "--ServerApp.port_retries=0",
-    ])
-    // env, not argv: other local users can read argv
-    .env("JUPYTER_TOKEN", &token)
-    .current_dir(&home)
-    .stdin(std::process::Stdio::null())
-    .stdout(std::process::Stdio::null())
-    .stderr(std::process::Stdio::piped())
-    .kill_on_drop(true);
-    cmd.process_group(0);
-    let child = cmd.spawn().context("jupyter-server did not start")?;
+    ]);
+    let child = leased(&cmd)
+        // env, not argv: other local users can read argv
+        .env("JUPYTER_TOKEN", &token)
+        .current_dir(&home)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("jupyter-server did not start")?;
     let server = Server {
         url: format!("http://127.0.0.1:{port}"),
         token,
@@ -199,6 +215,8 @@ fn spawn(s: &mut State) -> Result<()> {
 
 // Marks the server ready once it answers, and failed if it exits or never answers.
 async fn watch(generation: u64, mut child: Child, server: Server) {
+    // held here: `wait` would close it
+    let _lease = child.stdin.take();
     let last_line = Arc::new(Mutex::new(String::new()));
     if let Some(stderr) = child.stderr.take() {
         let last_line = Arc::clone(&last_line);
@@ -253,5 +271,18 @@ mod tests {
             &json!({"enabled": true, "serverUrl": "http://127.0.0.1:8888"})
         ));
         assert!(!wanted(&json!({"enabled": false})));
+    }
+
+    #[tokio::test]
+    async fn the_server_ends_with_its_lease() {
+        let mut sleep = Command::new("sleep");
+        sleep.arg("60");
+        let mut child = leased(&sleep).kill_on_drop(true).spawn().unwrap();
+        let lease = child.stdin.take();
+        let early = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
+        assert!(early.is_err(), "ended while the plugin holds it: {early:?}");
+        drop(lease);
+        let ended = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+        assert!(!ended.expect("outlived its lease").unwrap().success());
     }
 }
