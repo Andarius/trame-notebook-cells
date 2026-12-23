@@ -14,8 +14,9 @@ test.each([
   expect(tagMismatch(tag, "0.1.0") === null).toBe(ok);
 });
 
-test("src/mod.rs carries the same version and repo", () => {
+test("src/mod.rs and Cargo.toml carry the same version and repo", () => {
   const rs = readFileSync(new URL("./src/mod.rs", import.meta.url), "utf8");
   expect(rs).toContain(`const VERSION: &str = "${VERSION}";`);
   expect(rs).toContain(`const REPO: &str = "${REPO}";`);
+  expect(readFileSync(new URL("./Cargo.toml", import.meta.url), "utf8")).toContain(`\nversion = "${VERSION}"\n`);
 });

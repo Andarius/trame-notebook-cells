@@ -6,6 +6,7 @@ import { type EditorState, type Extension, StateEffect, StateField } from "@code
 import { type Command, Decoration, type DecorationSet, EditorView, hoverTooltip, showTooltip, type Tooltip } from "@codemirror/view";
 import { type Diagnostic, leadingImportsIn, type Severity, toCodePoints, toUtf16 } from "./analysis";
 import { complete, formatCode, inspect, optimizeImports, preferredKernel } from "./api";
+import { KIND, nameEnd, openParen, signature } from "./cell-help";
 import { ansiRuns } from "./cell-output";
 import { notebookSources } from "./notebook";
 
@@ -76,11 +77,6 @@ const diagnosticHover = hoverTooltip((view, pos) => {
 
 // Kernel completion
 
-const KIND: Record<string, string> = {
-  function: "function", class: "class", module: "namespace", keyword: "keyword", instance: "variable",
-  statement: "variable", param: "variable", property: "property", path: "text", magic: "keyword",
-};
-
 const kernelCompletion: CompletionSource = async (ctx) => {
   const kernel = preferredKernel();
   const word = ctx.matchBefore(/[\w.]*$/);
@@ -114,19 +110,6 @@ const docField = StateField.define<Tooltip | null>({
   provide: (f) => showTooltip.from(f),
 });
 
-// oxlint-disable-next-line no-control-regex -- ANSI escapes in IPython's inspect text
-const plain = (text: string) => text.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, "");
-
-/** IPython's inspect text, or only its signature lines for parameter info. */
-function docText(text: string, signatureOnly: boolean): string {
-  if (!signatureOnly) return text;
-  const lines = plain(text).split("\n");
-  const start = lines.findIndex((l) => /^(Init )?[Ss]ignature:/.test(l));
-  if (start < 0) return lines.slice(0, 3).join("\n");
-  const end = lines.findIndex((l, i) => i > start && /^[A-Z][\w ]*:/.test(l));
-  return lines.slice(start, end < 0 ? undefined : end).join("\n");
-}
-
 function docDom(text: string, error = false) {
   const dom = el("div", `cm-doc-tip${error ? " cm-doc-tip-error" : ""}`);
   const pre = el("pre", "cm-doc-pre");
@@ -150,40 +133,20 @@ async function inspectAt(view: EditorView, pos: number, signatureOnly: boolean) 
   try {
     const r = await inspect(kernel, code, toCodePoints(code, pos));
     if (view.state.doc.toString() !== code) return;
-    view.dispatch({ effects: showDoc.of(r.found && r.text ? tooltipAt(pos, docText(r.text, signatureOnly)) : tooltipAt(pos, "no documentation found")) });
+    view.dispatch({ effects: showDoc.of(r.found && r.text ? tooltipAt(pos, signatureOnly ? signature(r.text) : r.text) : tooltipAt(pos, "no documentation found")) });
   } catch (e) {
     flash(view, (e as Error).message);
   }
 }
 
-/** The end of the dotted name around `pos`, where IPython looks the object up. */
-function nameEnd(state: EditorState, pos: number): number | null {
-  const line = state.doc.lineAt(pos);
-  const after = /^[\w.]*/.exec(line.text.slice(pos - line.from))?.[0].length ?? 0;
-  const before = /[\w.]*$/.exec(line.text.slice(0, pos - line.from))?.[0].length ?? 0;
-  return after + before > 0 ? pos + after : null;
-}
-
 export const quickDoc: Command = (view) => {
-  const end = nameEnd(view.state, view.state.selection.main.head);
+  const end = nameEnd(view.state.doc.toString(), view.state.selection.main.head);
   if (end != null) void inspectAt(view, end, false);
   return true;
 };
 
-/** The unmatched `(` before the cursor: the call whose parameters it is in. */
-function openParen(state: EditorState, pos: number): number | null {
-  const text = state.sliceDoc(Math.max(0, pos - 2000), pos);
-  let depth = 0;
-  for (let i = text.length - 1; i >= 0; i--) {
-    const c = text[i];
-    if (c === ")") depth++;
-    else if (c === "(" && depth-- === 0) return pos - text.length + i;
-  }
-  return null;
-}
-
 export const parameterInfo: Command = (view) => {
-  const paren = openParen(view.state, view.state.selection.main.head);
+  const paren = openParen(view.state.doc.toString(), view.state.selection.main.head);
   if (paren == null) return false;
   void inspectAt(view, paren, true);
   return true;
